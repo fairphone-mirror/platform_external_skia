@@ -30,6 +30,14 @@
 #include <GLES/gl.h>
 #include <GLES/glext.h>
 
+#include <cutils/properties.h>
+
+// Direct access to private framework and HAL data to workaround Adreno 330 driver bugs.
+// DO NOT actually call anything from these headers; they are included only to access private
+// structs.
+#include "../../../../frameworks/native/libs/nativebase/include/nativebase/nativebase.h"
+#include "../../../../hardware/qcom/display/libgralloc/gralloc_priv.h"
+
 #define PROT_CONTENT_EXT_STR "EGL_EXT_protected_content"
 #define EGL_PROTECTED_CONTENT_EXT 0x32C0
 
@@ -157,6 +165,134 @@ GrBackendFormat GetBackendFormat(GrContext* context, AHardwareBuffer* hardwareBu
     return GrBackendFormat();
 }
 
+class NativeGLCleanupHelper {
+public:
+    NativeGLCleanupHelper(GrGLuint texID)
+        : fTexID(texID) { }
+    ~NativeGLCleanupHelper() {
+        // Compared to GLCleanupHelper, we don't have an EGLImageKHR, but a
+        // regular GL texture with its own storage. Thus, there's also no
+        // reference to the AHardwareBuffer anymore.
+        glDeleteTextures(1, &fTexID);
+    }
+private:
+    GrGLuint fTexID;
+};
+
+void delete_native_gl_texture(void* context) {
+    auto cleanupHelper = static_cast<NativeGLCleanupHelper*>(context);
+    delete cleanupHelper;
+}
+
+static GrBackendTexture createGLTextureFromPrivateHandle(
+    GrContext* context, const AHardwareBuffer* hardwareBuffer,
+    const int imageWidth, const int imageHeight,
+    DeleteImageProc* deleteProc, DeleteImageCtx* deleteCtx,
+    const GrBackendFormat& backendFormat) {
+
+    if (!hardwareBuffer) {
+        SkDebugf("createGLTextureFromPrivateHandle: Cannot work without AHardwareBuffer");
+        return GrBackendTexture();
+    }
+
+    const GrGLenum* glFormat = backendFormat.getGLFormat();
+    if (!glFormat) {
+        SkDebugf("createGLTextureFromPrivateHandle: backend API must be GL.");
+        return GrBackendTexture();
+    }
+
+    size_t bytesPerPixel = 0;
+    GrGLenum type = GL_INVALID_ENUM;
+    // In the fall-back OpenGL ES 2.0 context sized formats are not supported,
+    // so translate to the unsized format enums.
+    GrGLenum format = GL_INVALID_ENUM;
+    switch (*glFormat) {
+    case GR_GL_RGBA8:
+        format = GL_RGBA;
+        bytesPerPixel = 4;
+        type = GL_UNSIGNED_BYTE;
+        break;
+    case GR_GL_RGB565:
+        format = GL_RGB;
+        bytesPerPixel = 2;
+        type = GL_UNSIGNED_SHORT_5_6_5;
+        break;
+    default:
+        SkDebugf("createGLTextureFromPrivateHandle: Unsupported GL format %u", *glFormat);
+        return GrBackendTexture();
+    }
+
+    EGLClientBuffer clientBuffer = eglGetNativeClientBufferANDROID(hardwareBuffer);
+    const native_handle_t* nativeHandle =
+        reinterpret_cast<const ANativeWindowBuffer*>(clientBuffer)->handle;
+    const bool handleIsAsExpected = private_handle_t::validate(nativeHandle) == 0;
+    if (!handleIsAsExpected) {
+        SkDebugf("createGLTextureFromPrivateHandle: GraphicBuffer doesn't seem to map to gralloc "
+            "private handle.");
+        return GrBackendTexture();
+    }
+    const private_handle_t* hnd = static_cast<const private_handle_t*>(nativeHandle);
+
+    const int bufferWidth = hnd->width; // May be aligned and be larger than the actual image.
+    const int bufferHeight = hnd->height;
+    if (imageWidth > bufferWidth || imageHeight > bufferHeight) {
+        SkDebugf("createGLTextureFromPrivateHandle: image is larger than the buffer. This is not "
+            "supposed to happen.");
+        return GrBackendTexture();
+    }
+    const size_t bufferRowBytes = bufferWidth * bytesPerPixel;
+    // We access as many rows as the image has, aligned to the width of the buffer.
+    const size_t minBufferSize = bufferRowBytes * imageHeight;
+    if (hnd->size < 0 || static_cast<size_t>(hnd->size) < minBufferSize) {
+        SkDebugf("createGLTextureFromPrivateHandle: buffer is smaller than expected or invalid.");
+        return GrBackendTexture();
+    }
+
+    const char* bufferData = reinterpret_cast<const char*>(hnd->base);
+
+    GrGLuint texID;
+    glGenTextures(1, &texID);
+    glBindTexture(GL_TEXTURE_2D, texID);
+
+    if (imageWidth == bufferWidth) {
+        // Take the quick path if possible
+        glTexImage2D(GL_TEXTURE_2D, 0, format, imageWidth, imageHeight, 0, format, type, bufferData);
+    } else {
+        // The buffer has some extra space for alignment. Copy row by row.
+        // First allocate the texture storage without filling it.
+        glTexImage2D(GL_TEXTURE_2D, 0, format, imageWidth, imageHeight, 0, format, type, 0);
+        for (int y = 0; y < imageHeight; ++y) {
+            const void* bufferRowAddr = bufferData + static_cast<size_t>(y) * bufferRowBytes;
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y, imageWidth, 1, format, type, bufferRowAddr);
+        }
+    }
+    int gl_error;
+    bool hasGlError = false;
+    while (GL_NO_ERROR != (gl_error = glGetError())) {
+        SkDebugf("createGLTextureFromPrivateHandle: glGetError reports %i", gl_error);
+        hasGlError = true;
+    }
+    if (hasGlError) {
+        SkDebugf("createGLTextureFromPrivateHandle: discarding results, because we had GL errors.");
+        glDeleteTextures(1, &texID);
+        return GrBackendTexture();
+    }
+
+    GrGLTextureInfo textureInfo;
+    textureInfo.fID = texID;
+    SkASSERT(backendFormat.isValid());
+    textureInfo.fTarget = GL_TEXTURE_2D;
+    // Store the original, potentially sized format here, not the more compatible unsized one.
+    textureInfo.fFormat = *glFormat;
+
+    GrBackendTexture backendTex(imageWidth, imageHeight, GrMipMapped::kNo, textureInfo);
+
+    *deleteProc = delete_native_gl_texture;
+    *deleteCtx = new NativeGLCleanupHelper(texID);
+
+    return backendTex;
+}
+
 class GLCleanupHelper {
 public:
     GLCleanupHelper(GrGLuint texID, EGLImageKHR image, EGLDisplay display)
@@ -188,6 +324,26 @@ static GrBackendTexture make_gl_backend_texture(
         const GrBackendFormat& backendFormat,
         bool isRenderable) {
     while (GL_NO_ERROR != glGetError()) {} //clear GL errors
+
+    // On Adreno 330 drivers sampling from EGLImage bound to GL_TEXTURE_EXTERNAL_OES texture targets
+    // leads to artifacts. Copy image data into a regular GL texture instead.
+    static const bool gl_tex_workaround_enabled =
+        [] () -> bool {
+            const int value = property_get_bool("skia.force_gl_texture", 0);
+            SkDebugf("make_gl_backend_texture skia.force_gl_texture=%i", value);
+            return bool(value);
+        }();
+
+    if (gl_tex_workaround_enabled) {
+        GrBackendTexture tex = createGLTextureFromPrivateHandle(
+            context, hardwareBuffer, width, height, deleteProc, deleteCtx, backendFormat);
+
+        if (tex.isValid()) {
+            return tex;
+        }
+        SkDebugf("make_gl_backend_texture: Private data access workaround failed. Falling back "
+            "native buffer access.");
+    }
 
     EGLClientBuffer clientBuffer = eglGetNativeClientBufferANDROID(hardwareBuffer);
     EGLint attribs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
