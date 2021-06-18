@@ -233,6 +233,13 @@ static GrBackendTexture createGLTextureFromPrivateHandle(
     }
     const private_handle_t* hnd = static_cast<const private_handle_t*>(nativeHandle);
 
+    if (hnd->flags & private_handle_t::PRIV_FLAGS_NON_CPU_WRITER) {
+        // The buffer comes from a non-CPU hardware component. Specifically for buffers coming from
+        // hardware encoders, access doesn't seem to work reliably in the way it's done here.
+        SkDebugf("createGLTextureFromPrivateHandle: Cannot handle non-CPU buffers.");
+        return GrBackendTexture();
+    }
+
     const int bufferWidth = hnd->width; // May be aligned and be larger than the actual image.
     const int bufferHeight = hnd->height;
     if (imageWidth > bufferWidth || imageHeight > bufferHeight) {
