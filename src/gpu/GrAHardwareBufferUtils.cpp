@@ -240,6 +240,11 @@ static GrBackendTexture createGLTextureFromPrivateHandle(
         return GrBackendTexture();
     }
 
+    if (hnd->flags & private_handle_t::PRIV_FLAGS_HW_COMPOSER) {
+        SkDebugf("createGLTextureFromPrivateHandle: Cannot handle hardware composer buffers.");
+        return GrBackendTexture();
+    }
+
     const int bufferWidth = hnd->width; // May be aligned and be larger than the actual image.
     const int bufferHeight = hnd->height;
     if (imageWidth > bufferWidth || imageHeight > bufferHeight) {
