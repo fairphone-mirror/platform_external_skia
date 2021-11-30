@@ -190,44 +190,10 @@ void delete_native_gl_texture(void* context) {
     delete cleanupHelper;
 }
 
-// Note: process names are clamped in the proc file
-static constexpr size_t EGLImageWorkaroundMaxNameLength = 16;
 static const auto EGLImageWorkaroundBlacklist = std::array{
-    "android.camera2",
-    "roid.camera.cts",
+    "com.android.camera2",
+    "android.camera.cts",
 };
-
-static std::string readProcessName() {
-    const char* const path = "/proc/self/status";
-    struct RaiiFile {
-        FILE * f;
-        RaiiFile(FILE * f) : f(f) {}
-        ~RaiiFile() { if (f) fclose(f); }
-        operator FILE*() { return f; }
-    };
-    RaiiFile file = fopen(path, "r");
-    if (file == NULL) {
-        SkDebugf("Failed to open %s: %s", path, strerror(errno));
-        return {};
-    }
-    // Assume the kernel-side implementation doesn't change, to keep the code here simple:
-    // Expected content: 'Name:\t<process_name>\n...'
-    if (fseek(file, strlen("Name:\t"), SEEK_SET) == -1) {
-        SkDebugf("Failed to seek in file %s: %s", path, strerror(errno));
-        return {};
-    }
-    constexpr size_t bufferSize = EGLImageWorkaroundMaxNameLength;
-    std::array<char, bufferSize> buffer;
-    // Read the process name. fgets will copy the newline character as well, but only if the name is
-    // shorter than the maximum length (buffer size).
-    if (!fgets(buffer.data(), bufferSize, file)) {
-        SkDebugf("Failed to read %s: %s", path, strerror(errno));
-        return {};
-    }
-    // Chop off the newline character (on short process names).
-    buffer[strcspn(buffer.data(), "\n")] = '\0';
-    return buffer.data();
-}
 
 static bool isProcessOnEGLWorkaroundBlacklist() {
     static bool checked = false;
@@ -236,8 +202,8 @@ static bool isProcessOnEGLWorkaroundBlacklist() {
         return isOnBlacklist;
     }
 
-    const std::string processName = readProcessName();
-    if (processName.empty()) {
+    const char* processName = getprogname();
+    if (!processName) {
         // Cannot read, so need to assume false.
         isOnBlacklist = false;
         checked = true;
@@ -245,7 +211,7 @@ static bool isProcessOnEGLWorkaroundBlacklist() {
     }
 
     const auto& bl = EGLImageWorkaroundBlacklist;
-    isOnBlacklist = std::find(bl.begin(), bl.end(), processName) != bl.end();
+    isOnBlacklist = std::find(bl.begin(), bl.end(), std::string(processName)) != bl.end();
     checked = true;
 
     if (isOnBlacklist) {
